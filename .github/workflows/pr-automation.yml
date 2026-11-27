@@ -1,0 +1,733 @@
+name: Pull Request Automation
+
+# All four jobs are intentionally independent: they must always run in
+# parallel. Do not add `needs` dependencies between them.
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: pr-automation-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # ------------------------------------------------------------------
+  # 1. Code quality: ESLint + Prettier
+  # ------------------------------------------------------------------
+  code-quality:
+    name: code-quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run ESLint checks
+        id: eslint-check
+        continue-on-error: true
+        run: |
+          set +e
+          npm run lint > eslint-report.log 2>&1
+          ESLINT_EXIT=$?
+          set -e
+          echo "eslint_exit_code=$ESLINT_EXIT" >> "$GITHUB_OUTPUT"
+          exit $ESLINT_EXIT
+
+      - name: Run Prettier formatting checks
+        id: prettier-check
+        continue-on-error: true
+        run: |
+          set +e
+          npx prettier --check "src/**/*.js" "tests/**/*.js" > prettier-report.log 2>&1
+          PRETTIER_EXIT=$?
+          set -e
+          echo "prettier_exit_code=$PRETTIER_EXIT" >> "$GITHUB_OUTPUT"
+          exit $PRETTIER_EXIT
+
+      - name: Post Code Quality Report
+        if: always()
+        uses: actions/github-script@v7
+        id: post-code-quality-report
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- pr-automation:code-quality -->';
+            const eslintOutcome = "${{ steps.eslint-check.outcome }}";
+            const prettierOutcome = "${{ steps.prettier-check.outcome }}";
+
+            function statusText(outcome) {
+              if (outcome === 'success') return '✅ Passed';
+              if (outcome === 'skipped') return '⏭️ Skipped';
+              return '❌ Failed';
+            }
+
+            function readExcerpt(file, maxLines = 40) {
+              try {
+                return fs.readFileSync(file, 'utf8')
+                  .split('\n')
+                  .slice(0, maxLines)
+                  .join('\n')
+                  .trim();
+              } catch (error) {
+                return '';
+              }
+            }
+
+            const report = [
+              marker,
+              '## Code Quality Report',
+              '',
+              '| Check | Status |',
+              '| --- | --- |',
+              `| **ESLint** | ${statusText(eslintOutcome)} |`,
+              `| **Prettier** | ${statusText(prettierOutcome)} |`,
+              '',
+              '### ESLint output',
+              '```text',
+              readExcerpt('eslint-report.log') || 'No output captured.',
+              '```',
+              '',
+              '### Prettier output',
+              '```text',
+              readExcerpt('prettier-report.log') || 'No output captured.',
+              '```'
+            ].join('\n');
+
+            const { owner, repo } = context.repo;
+            const issueNumber = context.issue.number;
+            const { data: comments } = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              per_page: 100
+            });
+            const existing = comments.find(
+              (comment) => comment.body && comment.body.includes(marker)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body: report
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: report
+              });
+            }
+
+      - name: Fail if code quality checks failed
+        if: always()
+        run: |
+          if [ "${{ steps.eslint-check.outcome }}" != "success" ] || [ "${{ steps.prettier-check.outcome }}" != "success" ]; then
+            echo "::error::ESLint or Prettier checks failed. See the Code Quality Report comment for details."
+            exit 1
+          fi
+
+  # ------------------------------------------------------------------
+  # 2. Testing: full suite + coverage
+  # ------------------------------------------------------------------
+  testing-suite:
+    name: testing-suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run full test suite with coverage
+        id: test-suite
+        continue-on-error: true
+        run: |
+          set +e
+          npm test -- --coverage --coverageReporters=json-summary --coverageReporters=text > test-output.log 2>&1
+          TEST_EXIT=$?
+          set -e
+          echo "test_exit_code=$TEST_EXIT" >> "$GITHUB_OUTPUT"
+          exit $TEST_EXIT
+
+      - name: Upload coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: |
+            coverage/
+            test-output.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Post Test Coverage Report
+        if: always()
+        uses: actions/github-script@v7
+        id: post-test-coverage-report
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- pr-automation:test-coverage -->';
+            const testOutcome = "${{ steps.test-suite.outcome }}";
+
+            function statusText(outcome) {
+              if (outcome === 'success') return '✅ Passed';
+              if (outcome === 'skipped') return '⏭️ Skipped';
+              return '❌ Failed';
+            }
+
+            function readExcerpt(file, maxLines = 40) {
+              try {
+                return fs.readFileSync(file, 'utf8')
+                  .split('\n')
+                  .slice(0, maxLines)
+                  .join('\n')
+                  .trim();
+              } catch (error) {
+                return '';
+              }
+            }
+
+            function formatPct(value) {
+              return typeof value === 'number' ? `${value.toFixed(2)}%` : 'N/A';
+            }
+
+            let coverage = null;
+            try {
+              const summary = JSON.parse(
+                fs.readFileSync('coverage/coverage-summary.json', 'utf8')
+              );
+              coverage = summary.total || null;
+            } catch (error) {
+              core.warning(
+                `Could not read coverage/coverage-summary.json: ${error.message}`
+              );
+            }
+
+            const report = [
+              marker,
+              '## Test Coverage Report',
+              '',
+              `- **Test suite**: ${statusText(testOutcome)}`,
+              `- **Lines**: ${coverage && coverage.lines ? formatPct(coverage.lines.pct) : 'N/A'}`,
+              `- **Statements**: ${coverage && coverage.statements ? formatPct(coverage.statements.pct) : 'N/A'}`,
+              `- **Functions**: ${coverage && coverage.functions ? formatPct(coverage.functions.pct) : 'N/A'}`,
+              `- **Branches**: ${coverage && coverage.branches ? formatPct(coverage.branches.pct) : 'N/A'}`,
+              '',
+              'Coverage artifacts (including `coverage/lcov-report/index.html`) are uploaded as the `coverage-report` artifact.',
+              '',
+              '### Test output',
+              '```text',
+              readExcerpt('test-output.log') || 'No output captured.',
+              '```'
+            ].join('\n');
+
+            const { owner, repo } = context.repo;
+            const issueNumber = context.issue.number;
+            const { data: comments } = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              per_page: 100
+            });
+            const existing = comments.find(
+              (comment) => comment.body && comment.body.includes(marker)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body: report
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: report
+              });
+            }
+
+      - name: Fail if tests failed
+        if: always()
+        run: |
+          if [ "${{ steps.test-suite.outcome }}" != "success" ]; then
+            echo "::error::Test suite or coverage thresholds failed. See the Test Coverage Report comment for details."
+            exit 1
+          fi
+
+  # ------------------------------------------------------------------
+  # 3. Security: dependencies + secrets
+  # ------------------------------------------------------------------
+  security-scan:
+    name: security-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run dependency vulnerability audit
+        id: npm-audit
+        continue-on-error: true
+        run: |
+          set +e
+          npm audit --audit-level=high --json > npm-audit.json 2> npm-audit.stderr.log
+          AUDIT_EXIT=$?
+          set -e
+          echo "audit_exit_code=$AUDIT_EXIT" >> "$GITHUB_OUTPUT"
+          exit $AUDIT_EXIT
+
+      - name: Scan code changes for secrets
+        id: secret-scan
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          git fetch --no-tags --depth=1 origin "$BASE_SHA" || \
+            git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
+
+          git diff "$BASE_SHA" HEAD --unified=0 > /tmp/pr-diff.txt
+          grep '^+' /tmp/pr-diff.txt | grep -v '^+++' > /tmp/pr-added-lines.txt || true
+          git diff --name-only "$BASE_SHA" HEAD > /tmp/pr-files.txt || true
+
+          cat > /tmp/secret-patterns.regex <<'REGEX'
+          (-----BEGIN [A-Z ]*PRIVATE KEY-----)
+          (AKIA[0-9A-Z]{16})
+          (ASIA[0-9A-Z]{16})
+          (gh[pousr]_[A-Za-z0-9]{36,})
+          (github_pat_[A-Za-z0-9_]{20,})
+          (xox[baprs]-[A-Za-z0-9-]{10,})
+          (eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})
+          ((api[_-]?key|apikey|secret|password|passwd|token|auth)[[:space:]]*[:=][[:space:]]*['"][^'"]{8,}['"])
+          (sk-[A-Za-z0-9]{20,})
+          REGEX
+
+          if grep -nEi -f /tmp/secret-patterns.regex /tmp/pr-added-lines.txt > secret-findings.log 2>&1; then
+            SECRET_COUNT=$(wc -l < secret-findings.log | tr -d ' ')
+            echo "::warning::Potential secret(s) detected in this pull request."
+          else
+            SECRET_COUNT=0
+          fi
+
+          {
+            echo "Potential secret findings: $SECRET_COUNT"
+            echo "Changed files scanned: $(wc -l < /tmp/pr-files.txt | tr -d ' ')"
+            echo "---"
+            if [ "$SECRET_COUNT" -gt 0 ]; then
+              cat secret-findings.log
+            else
+              echo "No secrets detected in the changed files."
+            fi
+          } > secret-scan.log
+
+          echo "secret_count=$SECRET_COUNT" >> "$GITHUB_OUTPUT"
+          if [ "$SECRET_COUNT" -gt 0 ]; then
+            exit 1
+          fi
+
+      - name: Post Security Scan Report
+        if: always()
+        uses: actions/github-script@v7
+        id: post-security-scan-report
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- pr-automation:security-scan -->';
+            const auditOutcome = "${{ steps.npm-audit.outcome }}";
+            const secretOutcome = "${{ steps.secret-scan.outcome }}";
+
+            function statusText(outcome) {
+              if (outcome === 'success') return '✅ Passed';
+              if (outcome === 'skipped') return '⏭️ Skipped';
+              return '❌ Failed';
+            }
+
+            function readExcerpt(file, maxLines = 60) {
+              try {
+                return fs.readFileSync(file, 'utf8')
+                  .split('\n')
+                  .slice(0, maxLines)
+                  .join('\n')
+                  .trim();
+              } catch (error) {
+                return '';
+              }
+            }
+
+            let audit = null;
+            try {
+              audit = JSON.parse(fs.readFileSync('npm-audit.json', 'utf8'));
+            } catch (error) {
+              core.warning(`Could not read npm-audit.json: ${error.message}`);
+            }
+
+            const vulnerabilities =
+              audit && audit.metadata ? audit.metadata.vulnerabilities : null;
+            const totalVulnerabilities =
+              vulnerabilities && typeof vulnerabilities.total === 'number'
+                ? vulnerabilities.total
+                : null;
+            const vulnerabilityDetails =
+              audit && audit.vulnerabilities
+                ? Object.values(audit.vulnerabilities)
+                    .map(
+                      (vulnerability) =>
+                        `- **${vulnerability.name}**@${vulnerability.range}: ${vulnerability.severity} — ${vulnerability.title}`
+                    )
+                    .slice(0, 10)
+                : [];
+
+            const secretLog = readExcerpt('secret-scan.log');
+            const secretCountMatch = secretLog.match(
+              /Potential secret findings: (\d+)/
+            );
+            const secretCount = secretCountMatch
+              ? Number(secretCountMatch[1])
+              : null;
+
+            const report = [
+              marker,
+              '## Security Scan Report',
+              '',
+              '### Dependencies',
+              `- **Vulnerabilities found**: ${
+                totalVulnerabilities === null ? 'N/A' : totalVulnerabilities
+              }`,
+              `- **Dependency audit**: ${statusText(auditOutcome)}`,
+              ...(vulnerabilityDetails.length > 0
+                ? ['', 'Vulnerability details:']
+                : ['', 'No vulnerability details available.']),
+              ...vulnerabilityDetails,
+              '',
+              '### Secrets',
+              `- **Secret scan**: ${
+                secretOutcome === 'success'
+                  ? '✅ No secrets found'
+                  : statusText(secretOutcome)
+              }`,
+              `- **Findings**: ${secretCount === null ? 'N/A' : secretCount}`,
+              '',
+              '```text',
+              secretLog || 'No secret scan output captured.',
+              '```',
+              '',
+              'The full `npm audit --json` output is available in the workflow logs.'
+            ].join('\n');
+
+            const { owner, repo } = context.repo;
+            const issueNumber = context.issue.number;
+            const { data: comments } = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              per_page: 100
+            });
+            const existing = comments.find(
+              (comment) => comment.body && comment.body.includes(marker)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body: report
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: report
+              });
+            }
+
+      - name: Fail if security checks failed
+        if: always()
+        run: |
+          if [ "${{ steps.npm-audit.outcome }}" != "success" ] || [ "${{ steps.secret-scan.outcome }}" != "success" ]; then
+            echo "::error::Security scan failed. See the Security Scan Report comment for details."
+            exit 1
+          fi
+
+  # ------------------------------------------------------------------
+  # 4. Build validation: build + endpoint smoke tests
+  # ------------------------------------------------------------------
+  build-validation:
+    name: build-validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build application
+        id: build
+        continue-on-error: true
+        run: |
+          set +e
+          npm run build > build.log 2>&1
+          BUILD_EXIT=$?
+          set -e
+          echo "build_exit_code=$BUILD_EXIT" >> "$GITHUB_OUTPUT"
+          exit $BUILD_EXIT
+
+      - name: Start application and validate endpoints
+        id: endpoint-validation
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+
+          PORT="${PORT:-3000}"
+          export PORT
+          npm start > /tmp/app.log 2>&1 &
+          APP_PID=$!
+          trap 'kill "$APP_PID" 2>/dev/null || true' EXIT
+
+          READY=0
+          for _ in $(seq 1 30); do
+            if curl -sf "http://localhost:${PORT}/health" > /dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+
+          {
+            echo "## Build Validation Log"
+            echo ""
+            echo "Build outcome: ${{ steps.build.outcome }}"
+            echo "Commit: ${GITHUB_SHA}"
+            echo "Branch: ${GITHUB_HEAD_REF:-unknown}"
+            echo "PR: ${{ github.event.pull_request.number }}"
+            echo "Application port: ${PORT}"
+            echo ""
+
+            if [ "$READY" -ne 1 ]; then
+              echo "::error::Application did not become ready."
+              cat /tmp/app.log
+              exit 1
+            fi
+
+            echo "✅ Application started successfully."
+
+            failures=0
+
+            check_get() {
+              local path="$1"
+              local expected="$2"
+              local code
+              code=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:${PORT}${path}")
+              if [ "$code" = "$expected" ]; then
+                echo "✅ GET ${path} -> ${code}"
+              else
+                echo "❌ GET ${path} -> ${code} (expected ${expected})"
+                failures=$((failures + 1))
+              fi
+            }
+
+            check_get "/" 200
+            check_get "/health" 200
+            check_get "/users" 200
+            check_get "/status/deployment" 200
+
+            calc_code=$(curl -s -o /tmp/calculate-response.json -w '%{http_code}' \
+              -X POST "http://localhost:${PORT}/calculate" \
+              -H 'Content-Type: application/json' \
+              -d '{"operation":"add","a":7,"b":5}')
+            calc_result=$(node -e "const data = require('/tmp/calculate-response.json'); process.stdout.write(String(data.result || 'unknown'));" 2>/dev/null || echo "unknown")
+            if [ "$calc_code" = "200" ] && [ "$calc_result" = "12" ]; then
+              echo "✅ POST /calculate -> ${calc_code} (result ${calc_result})"
+            else
+              echo "❌ POST /calculate -> ${calc_code} (result ${calc_result})"
+              failures=$((failures + 1))
+            fi
+
+            user_email="ci-user-${GITHUB_RUN_ID:-$(date +%s)}@example.com"
+            user_code=$(curl -s -o /tmp/user-response.json -w '%{http_code}' \
+              -X POST "http://localhost:${PORT}/users" \
+              -H 'Content-Type: application/json' \
+              -d "{\"name\":\"CI User\",\"email\":\"${user_email}\"}")
+            if [ "$user_code" = "201" ]; then
+              echo "✅ POST /users -> ${user_code}"
+            else
+              echo "❌ POST /users -> ${user_code}"
+              failures=$((failures + 1))
+            fi
+
+            echo ""
+            if [ "$failures" -gt 0 ]; then
+              echo "❌ Endpoint validation failed with ${failures} failure(s)."
+              exit 1
+            fi
+
+            echo "✅ All endpoints validated successfully."
+          } > build-validation.log 2>&1
+
+          STATUS=$?
+          cat build-validation.log
+          exit $STATUS
+
+      - name: Create deployment preview artifacts
+        if: always()
+        run: |
+          mkdir -p deployment-preview
+          cat > deployment-preview/deployment-preview.json <<JSON
+          {
+            "pr": ${{ github.event.pull_request.number }},
+            "head_sha": "${{ github.event.pull_request.head.sha }}",
+            "base_ref": "${{ github.base_ref }}",
+            "build_status": "${{ steps.build.outcome }}",
+            "endpoint_validation": "${{ steps.endpoint-validation.outcome }}",
+            "preview_url": "http://localhost:3000",
+            "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          JSON
+          if [ -f build-validation.log ]; then
+            cp build-validation.log deployment-preview/build-validation.log
+          fi
+
+      - name: Upload deployment preview artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-preview
+          path: deployment-preview/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Post Build Validation Report
+        if: always()
+        uses: actions/github-script@v7
+        id: post-build-validation-report
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- pr-automation:build-validation -->';
+            const buildOutcome = "${{ steps.build.outcome }}";
+            const endpointOutcome = "${{ steps.endpoint-validation.outcome }}";
+
+            function statusText(outcome) {
+              if (outcome === 'success') return '✅ Passed';
+              if (outcome === 'skipped') return '⏭️ Skipped';
+              return '❌ Failed';
+            }
+
+            function readExcerpt(file, maxLines = 50) {
+              try {
+                return fs.readFileSync(file, 'utf8')
+                  .split('\n')
+                  .slice(0, maxLines)
+                  .join('\n')
+                  .trim();
+              } catch (error) {
+                return '';
+              }
+            }
+
+            const report = [
+              marker,
+              '## Build Validation',
+              '',
+              `- **Build**: ${statusText(buildOutcome)}`,
+              `- **Endpoint validation**: ${
+                endpointOutcome === 'success'
+                  ? '✅ All endpoints accessible'
+                  : statusText(endpointOutcome)
+              }`,
+              `- **Commit**: ${context.sha}`,
+              `- **PR**: #${context.issue.number}`,
+              '- **Preview URL**: http://localhost:3000',
+              '',
+              '### Validation log',
+              '```text',
+              readExcerpt('build-validation.log') || 'No validation output captured.',
+              '```',
+              '',
+              'Deployment preview artifacts are uploaded as the `deployment-preview` artifact for this workflow run.'
+            ].join('\n');
+
+            const { owner, repo } = context.repo;
+            const issueNumber = context.issue.number;
+            const { data: comments } = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              per_page: 100
+            });
+            const existing = comments.find(
+              (comment) => comment.body && comment.body.includes(marker)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body: report
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: report
+              });
+            }
+
+      - name: Fail if build validation failed
+        if: always()
+        run: |
+          if [ "${{ steps.build.outcome }}" != "success" ] || [ "${{ steps.endpoint-validation.outcome }}" != "success" ]; then
+            echo "::error::Build validation failed. See the Build Validation comment for details."
+            exit 1
+          fi
