@@ -1,0 +1,45 @@
+name: Test Deployment Check
+
+on:
+  workflow_dispatch:
+    inputs:
+      message:
+        description: Diagnostic message
+        required: false
+        default: 'hello'
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  pre-deployment:
+    name: pre-deployment
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run linter
+        run: npm run lint
+
+      - name: Run tests
+        run: npm test
+
+      - name: Run diagnostics
+        run: |
+          set -euo pipefail
+          echo "HEAD=$(git rev-parse HEAD)"
+          echo "PREVIOUS=$(git rev-parse HEAD~1 || true)"
+          echo "VERSION=$(node -p \"require('./package.json').version\")"
