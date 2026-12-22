@@ -1,0 +1,561 @@
+name: Issue Management Automation
+
+on:
+  issues:
+    types:
+      - opened
+      - labeled
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  contents: read
+
+concurrency:
+  group: issue-automation-${{ github.event.issue.number || 'manual' }}
+  cancel-in-progress: false
+
+jobs:
+  setup-labels:
+    name: Setup Required Labels
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    description: >- 
+      Guarantees that the category, priority and status labels used by the
+      automation exist in the repository, creating them (with descriptions)
+      when they are missing. Runs first so every later job can rely on them.
+    steps:
+      - name: Ensure labels exist
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            // Managed label taxonomy: name -> description.
+            const requiredLabels = {
+              bug: "Something isn't working",
+              enhancement: "New feature or request",
+              epic: "Large feature requiring multiple sub-tasks",
+              maintenance: "Maintenance and housekeeping tasks",
+              "priority-critical": "Critical priority issue",
+              "priority-high": "High priority issue",
+              "priority-medium": "Medium priority issue",
+              "priority-low": "Low priority issue",
+              "needs-triage": "Needs to be reviewed by maintainers",
+              "needs-review": "Awaiting review from maintainers",
+              "first-time-contributor": "Issue created by first-time contributor"
+            };
+
+            async function main() {
+              const { data: existingLabels } = await github.rest.issues.listLabelsForRepo({
+                owner,
+                repo,
+                perPage: 100
+              });
+              const existing = new Map(existingLabels.map((label) => [label.name, label]));
+              const created = [];
+
+              for (const [name, description] of Object.entries(requiredLabels)) {
+                const found = existing.get(name);
+                if (found) {
+                  if (found.description !== description) {
+                    await github.rest.issues.updateLabel({
+                      owner,
+                      repo,
+                      label_id: found.id,
+                      description
+                    });
+                  }
+                  continue;
+                }
+                const { data: label } = await github.rest.issues.createLabel({
+                  owner,
+                  repo,
+                  name,
+                  description
+                });
+                existing.set(name, label);
+                created.push(name);
+              }
+
+              console.log(
+                `Labels ready (${Object.keys(requiredLabels).length} total).` +
+                ` Created this run: ${created.length ? created.join(", ") : "none (already existed)"}`
+              );
+            }
+
+            main().catch((error) => {
+              console.error("Label setup failed:", error);
+              process.exit(1);
+            });
+
+  issue-triage:
+    name: Issue Triage
+    needs: setup-labels
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    description: >- 
+      Auto-assigns category labels from keywords in the issue title and
+      priority labels from keywords in the title or body (highest priority
+      wins). Every new issue is initially marked with the "needs-triage"
+      status label.
+    steps:
+      - name: Auto-label issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const issueNumber = Number(github.event.issue.number);
+
+            async function main() {
+              if (!Number.isFinite(issueNumber)) {
+                console.log("No issue number in the event payload. Nothing to triage.");
+                return;
+              }
+
+              const { data: issue } = await github.rest.issues.get({
+                owner,
+                repo,
+                issue_number: issueNumber
+              });
+
+              // Guard: never re-process automation-created sub-tasks.
+              const authorLogin = String((issue.author && issue.author.login) || "");
+              if (authorLogin.includes("github-actions") || /^\[subtask\]/i.test(issue.title)) {
+                console.log(`Skipping automated sub-task #${issueNumber}.`);
+                return;
+              }
+
+              const labels = new Set(issue.labels.map((label) => label.name));
+
+              async function addLabel(name) {
+                if (labels.has(name)) {
+                  console.log(`Label "${name}" is already present.`);
+                  return;
+                }
+                await github.rest.issues.addLabelsToLabelable({
+                  owner,
+                  repo,
+                  labelable_type: "issue",
+                  labelable_id: issueNumber,
+                  labels: [name]
+                });
+                labels.add(name);
+                console.log(`Added label "${name}.");
+              }
+
+              // ---- Category labels: keywords in the TITLE (case-insensitive) ----
+              const title = issue.title.toLowerCase();
+              if (title.includes("bug")) await addLabel("bug");
+              if (title.includes("epic")) await addLabel("epic");
+              if (title.includes("maintenance")) await addLabel("maintenance");
+
+              // ---- Priority labels: keywords in TITLE OR BODY (highest wins) ----
+              const searchable = `${issue.title} ${issue.body || ""}`.toLowerCase();
+              let priority = "priority-medium"; // default when no keywords are found
+              if (/critical|urgent|production|outage/.test(searchable)) {
+                priority = "priority-critical";
+              } else if (/important|high|blocking/.test(searchable)) {
+                priority = "priority-high";
+              } else if (/medium|normal/.test(searchable)) {
+                priority = "priority-medium";
+              } else if (/low|nice-to-have|minor/.test(searchable)) {
+                priority = "priority-low";
+              }
+              await addLabel(priority);
+              console.log(`Detected priority: ${priority}`);
+
+              // ---- Status: mark as needing triage (unless already past triage) ----
+              if (!labels.has("needs-triage") && !labels.has("needs-review")) {
+                await addLabel("needs-triage");
+              }
+            }
+
+            main().catch((error) => {
+              console.error("Issue triage failed:", error);
+              process.exit(1);
+            });
+
+  task-breakdown:
+    name: Task Breakdown
+    needs: issue-triage
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    description: >- 
+      For issues whose title contains "Epic", creates exactly four linked
+      sub-issues (Requirements Analysis, Design and Architecture,
+      Implementation, Testing and Documentation), labels them and updates
+      the parent issue body with a "## Epic Tasks" checklist.
+    steps:
+      - name: Break epic into sub-tasks
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const issueNumber = Number(github.event.issue.number);
+
+            const taskNames = [
+              "Requirements Analysis",
+              "Design and Architecture",
+              "Implementation",
+              "Testing and Documentation"
+            ];
+
+            async function main() {
+              if (!Number.isFinite(issueNumber)) {
+                console.log("No issue number in the event payload. Nothing to break down.");
+                return;
+              }
+
+              const { data: issue } = await github.rest.issues.get({
+                owner,
+                repo,
+                issue_number: issueNumber
+              });
+
+              // Guard: never re-process automation-created sub-tasks.
+              const authorLogin = String((issue.author && issue.author.login) || "");
+              if (authorLogin.includes("github-actions") || /^\[subtask\]/i.test(issue.title)) {
+                console.log(`Skipping automated sub-task #${issueNumber}.`);
+                return;
+              }
+
+              if (!/epic/i.test(issue.title)) {
+                console.log(`Issue #${issueNumber} is not an epic. Skipping task breakdown.`);
+                return;
+              }
+
+              // Locate sub-issues that were already created for this epic.
+              const allIssues = await github.paginate(
+                github.rest.issues.listForRepo({ owner, repo, state: "all", perPage: 100 })
+              );
+              const subs = allIssues.filter(
+                (candidate) =>
+                  candidate.title.startsWith("[SUBTASK]") &&
+                  candidate.body &&
+                  `Related to #${issueNumber}` in candidate.body
+              );
+
+              const subsById = new Map();
+              for (const candidate of subs) {
+                const match = /^\[subtask\].* - Task (\d+): .*$/i.exec(candidate.title);
+                if (match) {
+                  subsById.set(Number(match[1]), candidate);
+                }
+              }
+
+              // Create any missing sub-issues (exactly four in total).
+              for (let n = 1; n <= taskNames.length; n++) {
+                const existing = subsById.get(n);
+                if (existing) {
+                  const missing = ["enhancement", "needs-review"].filter(
+                    (labelName) => !existing.labels.some((label) => label.name === labelName)
+                  );
+                  for (const labelName of missing) {
+                    await github.rest.issues.addLabelsToLabelable({
+                      owner,
+                      repo,
+                      labelable_type: "issue",
+                      labelable_id: existing.number,
+                      labels: [labelName]
+                    });
+                  }
+                  continue;
+                }
+
+                const { data: subIssue } = await github.rest.issues.create({
+                  owner,
+                  repo,
+                  title: `[SUBTASK] ${issue.title} - Task ${n}: ${taskNames[n - 1]}`,
+                  body: [
+                    `Related to #${issueNumber}`,
+                    "",
+                    `This sub-task tracks **Task ${n}: ${taskNames[n - 1]}** of the epic *${issue.title}*.
+                    "",
+                    `### Task ${n}: ${taskNames[n - 1]}`
+                  ].join("\n"),
+                  labels: ["enhancement", "needs-review"]
+                });
+                subsById.set(n, subIssue);
+              }
+
+              // Rebuild the "## Epic Tasks" checklist in the parent body.
+              const checklist = [];
+              for (let n = 1; n <= taskNames.length; n++) {
+                checklist.push(`- [ ] #${subsById.get(n).number} - Task ${n}: ${taskNames[n - 1]}`);
+              }
+
+              let body = issue.body || "";
+              // Replace a previously generated section so re-runs stay idempotent.
+              body = body.replace(/## Epic Tasks\n[\s\S]*?(?=\n##|\Z)/, "\n");
+              body = body.replace(/\n{3,}/g, "\n\n").trimEnd();
+              body += `\n\n## Epic Tasks\n\n${checklist.join("\n")}\n`;
+
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                title: issue.title,
+                body
+              });
+
+              console.log(`Epic #${issueNumber} broken down into sub-issues:`);
+              console.log(checklist.join("\n"));
+            }
+
+            main().catch((error) => {
+              console.error("Task breakdown failed:", error);
+              process.exit(1);
+            });
+
+  auto-response:
+    name: Auto Response
+    needs: task-breakdown
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    description: >- 
+      Detects first-time contributors (within this repository only),
+      posts type-specific responses, assigns the "v1.0.0" milestone to
+      priority-high/priority-critical issues, and transitions the status
+      from "needs-triage" to "needs-review".
+    steps:
+      - name: Respond to issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const issueNumber = Number(github.event.issue.number);
+
+            async function main() {
+              if (!Number.isFinite(issueNumber)) {
+                console.log("No issue number in the event payload. Nothing to respond to.");
+                return;
+              }
+
+              const { data: issue } = await github.rest.issues.get({
+                owner,
+                repo,
+                issue_number: issueNumber
+              });
+
+              // Guard: never respond to automation-created sub-tasks.
+              const authorLogin = String((issue.author && issue.author.login) || "");
+              if (authorLogin.includes("github-actions") || /^\[subtask\]/i.test(issue.title)) {
+                console.log(`Skipping automated sub-task #${issueNumber}.`);
+                return;
+              }
+
+              const labels = new Set(issue.labels.map((label) => label.name));
+              const issueAuthorLogin = authorLogin;
+
+              // ---- First-time contributor check (scoped to THIS repository) ----
+              const allIssues = await github.paginate(
+                github.rest.issues.listForRepo({ owner, repo, state: "all", perPage: 100 })
+              );
+              const priorIssuesByAuthor = allIssues.filter((candidate) => {
+                if (candidate.number === issueNumber) return false;
+                const login = String((candidate.author && candidate.author.login) || "");
+                // Automation-created sub-issues (github-actions[bot]) never count as prior human work.
+                return login === issueAuthorLogin && !login.includes("github-actions");
+              });
+              const isFirstIssueInRepo = priorIssuesByAuthor.length === 0;
+
+              if (isFirstIssueInRepo && !labels.has("first-time-contributor")) {
+                await github.rest.issues.addLabelsToLabelable({
+                  owner,
+                  repo,
+                  labelable_type: "issue",
+                  labelable_id: issueNumber,
+                  labels: ["first-time-contributor"]
+                });
+                labels.add("first-time-contributor");
+                console.log("Issue author is creating their first issue in this repository.");
+              }
+
+              // ---- Post the type-specific auto-response (once per issue) ----
+              const { data: comments } = await github.rest.issues.listComments({
+                owner,
+                repo,
+                issue_number: issueNumber
+              });
+              const welcomePosted = comments.some((comment) =>
+                /🎟️ First-Time Contributor Welcome/i.test(comment.body)
+              );
+              const replyPosted = comments.some((comment) =>
+                /🤖 Issue Automation Update/i.test(comment.body)
+              );
+
+              if (isFirstIssueInRepo && !welcomePosted) {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  body: [
+                    "🎟️ **First-Time Contributor Welcome**",
+                    "",
+                    `Welcome aboard! This is the first issue you have opened in **${owner}/${repo}** — thank you for contributing!`
+                    "",
+                    "To help us respond quickly, please use the issue templates under `.github/ISSUE_TEMPLATE/` and keep these in mind:
+                    "
+                    "",
+                    "- If you are reporting a **bug**, follow the **Bug Report Guidelines**.",
+                    "- If you are proposing a **feature**, follow the **Feature Request Process**.",
+                    "- If the work relates to **maintenance**, follow the **Maintenance Guidelines**.",
+                    ""
+                    "We appreciate your effort and will route this issue to a maintainer shortly. 🎉"
+                  ].join("\n")
+                });
+                console.log("Welcome message posted.");
+              }
+
+              if (!replyPosted) {
+                let response;
+                if (labels.has("bug")) {
+                  response = [
+                    "🤖 **Issue Automation Update**",
+                    "",
+                    "Thank you for reporting this issue! Automated triage categorized it as a **bug**.",
+                    "",
+                    "Please follow the **Bug Report Guidelines**:
+                    "
+                    "",
+                    "1. **Steps to Reproduce** — list the exact steps needed to reproduce the problem.",
+                    "2. **Expected Behavior** — describe what should happen.",
+                    "3. **Actual Behavior** — describe what happens instead, with error messages or screenshots.",
+                    "4. **Environment Details** — versions, platform, and relevant configuration.
+                    "
+                    "5. **Impact** — clarify severity and whether users are blocked.
+                    "
+                    ""
+                    "A maintainer will pick this up during triage. Thank you!"
+                  ].join("\n");
+                } else if (labels.has("epic")) {
+                  response = [
+                    "🤖 **Issue Automation Update**",
+                    "",
+                    "Thank you for proposing this epic! Large features are broken down into tracked sub-tasks, and four sub-tasks have been created for this epic.",
+                    "",
+                    "Please follow the **Feature Request Process**:
+                    "
+                    "",
+                    "1. **Goal** — explain the problem the epic solves and the value it delivers.",
+                    "2. **Scope** — describe major components, dependencies, and out-of-scope items.",
+                    "3. **Acceptance Criteria** — what must be true for the epic to be complete.",
+                    "4. **Review Cadence** — how progress will be shared with stakeholders.
+                    "
+                    ""
+                    "The sub-task checklist is available under \"## Epic Tasks\" in this issue. Our maintainers will review the breakdown next.
+                  ].join("\n");
+                } else if (labels.has("maintenance")) {
+                  response = [
+                    "🤖 **Issue Automation Update**",
+                    "",
+                    "Thank you for submitting this maintenance request!",
+                    "",
+                    "Please follow the **Maintenance Guidelines**:
+                    "
+                    "",
+                    "1. **Scope** — list the modules, components, or areas covered.",
+                    "2. **Risk Assessment** — note breaking changes or downtime implications.",
+                    "3. **Rollback Plan** — describe how to safely revert the changes.
+                    "
+                    "4. **Verification** — how you will confirm the maintenance worked.
+                    "
+                    ""
+                    "Maintenance work is scheduled in the next maintenance window. Thanks for keeping the project healthy!
+                  ].join("\n");
+                } else {
+                  response = [
+                    "🤖 **Issue Automation Update**",
+                    "",
+                    "Thank you for opening this issue! It has been labeled for triage and is now waiting for maintainer review.",
+                    "",
+                    "Depending on the type of work, please follow the matching guidelines:
+                    "
+                    "",
+                    "- For **bugs**: the **Bug Report Guidelines**",
+                    "- For **features**: the **Feature Request Process**",
+                    "- For **maintenance**: the **Maintenance Guidelines**",
+                    ""
+                    "Feel free to attach screenshots, logs, or additional context.
+                  ].join("\n");
+                }
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  body: response
+                });
+                console.log("Auto-response posted.");
+              } else {
+                console.log("An auto-response has already been posted for this issue.");
+              }
+
+              // ---- Milestone: "v1.0.0" for priority-high and priority-critical ----
+              if (labels.has("priority-high") || labels.has("priority-critical")) {
+                let targetMilestone = null;
+                const { data: milestones } = await github.rest.milestones.listByRepo({
+                  owner,
+                  repo,
+                  perPage: 100
+                });
+                const found = milestones.find((milestone) => milestone.title === "v1.0.0");
+                if (found) {
+                  targetMilestone = found;
+                } else {
+                  const { data: createdMilestone } = await github.rest.milestones.create({
+                    owner,
+                    repo,
+                    milestone: {
+                      name: "v1.0.0",
+                      description: "Target milestone for high and critical priority issues."
+                    }
+                  });
+                  targetMilestone = createdMilestone;
+                  console.log("Milestone 'v1.0.0' created.");
+                }
+                if (!issue.milestone || issue.milestone.id !== targetMilestone.id) {
+                  await github.rest.issues.update({
+                    owner,
+                    repo,
+                    issue_number: issueNumber,
+                    milestone: targetMilestone.id
+                  });
+                  console.log("Milestone set to 'v1.0.0'.");
+                } else {
+                  console.log("Issue already assigned to milestone 'v1.0.0'.");
+                }
+              }
+
+              // ---- Status transition: needs-triage -> needs-review ----
+              if (labels.has("needs-triage") && !labels.has("needs-review")) {
+                await github.rest.issues.removeLabelsFromLabelable({
+                  owner,
+                  repo,
+                  labelable_type: "issue",
+                  labelable_id: issueNumber,
+                  labels: ["needs-triage"]
+                });
+                labels.delete("needs-triage");
+                await github.rest.issues.addLabelsToLabelable({
+                  owner,
+                  repo,
+                  labelable_type: "issue",
+                  labelable_id: issueNumber,
+                  labels: ["needs-review"]
+                });
+                labels.add("needs-review");
+                console.log("Status transitioned from 'needs-triage' to 'needs-review'.");
+              } else {
+                console.log("Status transition already applied or not applicable.");
+              }
+            }
+
+            main().catch((error) => {
+              console.error("Auto-response failed:", error);
+              process.exit(1);
+            });
